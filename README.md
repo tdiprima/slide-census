@@ -48,7 +48,7 @@ slidecensus /mnt/pathology --report-only
 
 # Other commands
 slidecensus push   --bucket wsi-archive --endpoint ...   # upload anything not yet pushed
-slidecensus report --bucket wsi-archive --endpoint ...  # regenerate reports; url/upload_error are for that destination (no --bucket: any)
+slidecensus report --bucket wsi-archive --endpoint ...   # regenerate reports for that destination
 slidecensus push   --dry-run ...                         # list what would be uploaded
 ```
 
@@ -84,7 +84,9 @@ standard AWS chain (env vars, `AWS_PROFILE`, `~/.aws/credentials`).
    are not re-hashed. Files that have disappeared are marked `missing`, but
    only after a complete scan: an interrupted or cancelled scan marks
    nothing. Files under a directory the scan can't read are kept, not marked
-   missing, and the scan summary counts these paths as `unreadable`.
+   missing, and the scan summary counts these paths as `unreadable`. A
+   narrower rescan (`--ext svs`, extra `--exclude`) does not mark files
+   outside its scope missing: only files no longer on disk are.
    Ctrl-C is safe: re-run the same command to resume.
 3. **Push.** Each unique checksum is uploaded once, to
    `<prefix>/<sha[0:2]>/<sha256><ext>`. `<ext>` comes from the detected
@@ -97,12 +99,16 @@ standard AWS chain (env vars, `AWS_PROFILE`, `~/.aws/credentials`).
    Upload records belong to an endpoint: the same bucket name on a different
    `--endpoint` is a separate destination. Records from before endpoint
    tracking are re-checked with one `HEAD` each, not re-uploaded.
-   The bytes are re-hashed while they upload. If a file changed after the
-   scan, the object is deleted and an error is recorded. If the delete
-   fails, the error says so, and the next push re-uploads to that key
-   instead of trusting the bad object. Objects carry
+   The bytes are re-hashed while they upload, and the upload is only
+   completed if they match the scanned checksum. A file changed after the
+   scan is never published: the upload is aborted and an error is recorded.
+   Interrupted multipart uploads leave hidden parts; an
+   `AbortIncompleteMultipartUpload` lifecycle rule on the bucket cleans them
+   up. Objects carry
    `x-amz-meta-sha256` and `x-amz-meta-source-name`.
-4. **Report.** Writes to `--out`:
+4. **Report.** Writes to `--out`. The `url`, `upload_error` and upload totals
+   are for one destination: the one just pushed to, or `--endpoint` /
+   `--bucket` for `report`. Without `--bucket`, any destination counts.
    - `inventory.csv` / `inventory.jsonl`: one row per file, with
      `duplicate_count` and the object `url`
    - `duplicates.csv`: every duplicate group, with reclaimable bytes
