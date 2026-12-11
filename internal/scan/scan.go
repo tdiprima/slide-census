@@ -144,6 +144,9 @@ func Run(ctx context.Context, st *store.Store, opt Options) (*Stats, error) {
 	if walkErr != nil {
 		return stats, walkErr // interrupted: do not mark unseen files missing
 	}
+	if err := ctx.Err(); err != nil {
+		return stats, err // cancelled after the walk: workers skipped queued files
+	}
 	if len(unreadable) > 0 {
 		opt.Log.Printf("warning: %d paths could not be read; inventory under them is kept, not marked missing", len(unreadable))
 	}
