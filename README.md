@@ -48,7 +48,7 @@ slidecensus /mnt/pathology --report-only
 
 # Other commands
 slidecensus push   --bucket wsi-archive --endpoint ...   # upload anything not yet pushed
-slidecensus report                                       # regenerate reports from the database
+slidecensus report --bucket wsi-archive --endpoint ...  # regenerate reports; url/upload_error are for that destination (no --bucket: any)
 slidecensus push   --dry-run ...                         # list what would be uploaded
 ```
 

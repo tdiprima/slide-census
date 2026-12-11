@@ -21,6 +21,7 @@ import (
 type Options struct {
 	OutDir         string
 	IncludeMissing bool
+	Dest           store.Dest // URLs and upload status are for this destination; zero = any
 }
 
 // Files written by Write, relative to OutDir.
@@ -144,7 +145,7 @@ func writeCSV(ctx context.Context, st *store.Store, opt Options, w *bufio.Writer
 	if err := cw.Write(header); err != nil {
 		return err
 	}
-	err := st.Rows(ctx, opt.IncludeMissing, func(r store.Row) error {
+	err := st.Rows(ctx, opt.IncludeMissing, opt.Dest, func(r store.Row) error {
 		return cw.Write([]string{
 			r.Path, strconv.FormatInt(r.Size, 10), r.Mtime.Format(time.RFC3339), r.SHA256, r.Format, r.Vendor,
 			r.ScannerModel, r.ScannerSerial, r.Software, itoa(r.Width), itoa(r.Height), itoa(int64(r.Levels)),
@@ -162,7 +163,7 @@ func writeCSV(ctx context.Context, st *store.Store, opt Options, w *bufio.Writer
 
 func writeJSONL(ctx context.Context, st *store.Store, opt Options, w *bufio.Writer) error {
 	enc := json.NewEncoder(w)
-	return st.Rows(ctx, opt.IncludeMissing, func(r store.Row) error {
+	return st.Rows(ctx, opt.IncludeMissing, opt.Dest, func(r store.Row) error {
 		return enc.Encode(jsonRow{
 			Path: r.Path, SizeBytes: r.Size, Mtime: r.Mtime, SHA256: r.SHA256, Format: r.Format, Vendor: r.Vendor,
 			ScannerModel: r.ScannerModel, ScannerSerial: r.ScannerSerial, Software: r.Software, Width: r.Width,
@@ -196,8 +197,8 @@ func writeDuplicates(ctx context.Context, st *store.Store, _ Options, w *bufio.W
 	return cw.Error()
 }
 
-func writeSummary(ctx context.Context, st *store.Store, _ Options, w *bufio.Writer) error {
-	t, err := st.Totals(ctx)
+func writeSummary(ctx context.Context, st *store.Store, opt Options, w *bufio.Writer) error {
+	t, err := st.Totals(ctx, opt.Dest)
 	if err != nil {
 		return err
 	}
@@ -212,6 +213,14 @@ func writeSummary(ctx context.Context, st *store.Store, _ Options, w *bufio.Writ
 	}
 
 	fmt.Fprintf(w, "# Whole-slide image inventory\n\nGenerated %s\n\n", time.Now().Format("2006-01-02 15:04 MST"))
+	switch {
+	case opt.Dest.Bucket == "":
+		fmt.Fprintf(w, "Upload status: any destination\n\n")
+	case opt.Dest.Endpoint == "":
+		fmt.Fprintf(w, "Upload status: bucket `%s` on AWS S3\n\n", opt.Dest.Bucket)
+	default:
+		fmt.Fprintf(w, "Upload status: bucket `%s` at %s\n\n", opt.Dest.Bucket, opt.Dest.Endpoint)
+	}
 	fmt.Fprintf(w, "| | Files | Size |\n|---|---:|---:|\n")
 	fmt.Fprintf(w, "| Total on storage | %d | %s |\n", t.Files, human.Bytes(t.Bytes))
 	fmt.Fprintf(w, "| Unique content (by SHA-256) | %d | %s |\n", t.UniqueFiles, human.Bytes(t.UniqueBytes))

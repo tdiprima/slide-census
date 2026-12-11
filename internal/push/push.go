@@ -146,8 +146,11 @@ func objectExt(c store.Candidate) string {
 	return strings.ToLower(filepath.Ext(c.Path))
 }
 
+// Dest is where this pusher records objects and upload errors.
+func (p *Pusher) Dest() store.Dest { return store.NewDest(p.opt.Endpoint, p.opt.Bucket) }
+
 // endpointID names the S3 service objects are recorded against; empty means AWS.
-func (p *Pusher) endpointID() string { return strings.TrimRight(p.opt.Endpoint, "/") }
+func (p *Pusher) endpointID() string { return p.Dest().Endpoint }
 
 // URL returns the HTTP reference recorded for a key.
 func (p *Pusher) URL(key string) string {
@@ -240,7 +243,7 @@ func (p *Pusher) Run(ctx context.Context, st *store.Store) (*Stats, error) {
 					}
 					atomic.AddInt64(&stats.Failed, 1)
 					p.opt.Log.Printf("upload error: %s: %v", c.Path, err)
-					if rerr := st.RecordUploadError(context.WithoutCancel(ctx), c.SHA256, err.Error()); rerr != nil {
+					if rerr := st.RecordUploadError(context.WithoutCancel(ctx), c.SHA256, p.Dest(), err.Error()); rerr != nil {
 						p.opt.Log.Printf("cannot record upload error: %v", rerr)
 					}
 				}

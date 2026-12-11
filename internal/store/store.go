@@ -71,9 +71,12 @@ CREATE TABLE IF NOT EXISTS bad_objects (
   PRIMARY KEY (endpoint, bucket, key)
 );
 CREATE TABLE IF NOT EXISTS upload_errors (
-  sha256 TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  bucket TEXT NOT NULL,
   error TEXT NOT NULL,
-  at TEXT NOT NULL
+  at TEXT NOT NULL,
+  PRIMARY KEY (sha256, endpoint, bucket)
 );
 `
 
@@ -100,8 +103,9 @@ func Open(path string) (*Store, error) {
 // with a HEAD request on the next push instead of being trusted blindly.
 const LegacyEndpoint = "legacy"
 
-// migrate creates the schema and upgrades an objects table keyed only by
-// (bucket, key) to one keyed by (endpoint, bucket, key).
+// migrate creates the schema, upgrades an objects table keyed only by
+// (bucket, key) to one keyed by (endpoint, bucket, key), and an upload_errors
+// table keyed only by sha256 to one keyed by (sha256, endpoint, bucket).
 func migrate(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -121,6 +125,19 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	var hasErrors, errorsHaveEndpoint int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'upload_errors'`).Scan(&hasErrors); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('upload_errors') WHERE name = 'endpoint'`).Scan(&errorsHaveEndpoint); err != nil {
+		return err
+	}
+	legacyErrors := hasErrors > 0 && errorsHaveEndpoint == 0
+	if legacyErrors {
+		if _, err := tx.Exec(`ALTER TABLE upload_errors RENAME TO upload_errors_v1`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(schema); err != nil {
 		return err
 	}
@@ -130,10 +147,36 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	if legacyErrors {
+		// The destination of these errors is unknown; any later success clears them.
+		if _, err := tx.Exec(`INSERT INTO upload_errors(sha256, endpoint, bucket, error, at)
+			SELECT sha256, ?, '', error, at FROM upload_errors_v1; DROP TABLE upload_errors_v1`, LegacyEndpoint); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Dest is an upload destination: an S3 endpoint (empty for AWS) and a bucket.
+// The zero Dest (no bucket) means every destination.
+type Dest struct {
+	Endpoint, Bucket string
+}
+
+// NewDest normalises endpoint so the same service always gets the same identity.
+func NewDest(endpoint, bucket string) Dest {
+	return Dest{Endpoint: strings.TrimRight(endpoint, "/"), Bucket: bucket}
+}
+
+// destArgs are the arguments for destSQL(alias).
+func (d Dest) args() []any { return []any{d.Bucket, d.Endpoint, d.Bucket} }
+
+// destSQL filters table alias t to dest; pass dest.args() for its placeholders.
+func destSQL(t string) string {
+	return `(? = '' OR (` + t + `.endpoint = ? AND ` + t + `.bucket = ?))`
+}
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
 
@@ -434,7 +477,8 @@ func (s *Store) RecordObject(ctx context.Context, sha string, size int64, endpoi
 		etag=excluded.etag, uploaded_at=excluded.uploaded_at`, endpoint, bucket, key, sha, size, url, etag, now()); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM upload_errors WHERE sha256 = ?`, sha); err != nil {
+	if _, err := tx.Exec(`DELETE FROM upload_errors WHERE sha256 = ? AND ((endpoint = ? AND bucket = ?) OR endpoint = ?)`,
+		sha, endpoint, bucket, LegacyEndpoint); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM bad_objects WHERE endpoint = ? AND bucket = ? AND key = ?`, endpoint, bucket, key); err != nil {
@@ -453,9 +497,9 @@ func (s *Store) IsBadObject(ctx context.Context, endpoint, bucket, key string) (
 	return n > 0, err
 }
 
-func (s *Store) RecordUploadError(ctx context.Context, sha, msg string) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO upload_errors(sha256, error, at) VALUES (?,?,?)
-		ON CONFLICT(sha256) DO UPDATE SET error=excluded.error, at=excluded.at`, sha, msg, now())
+func (s *Store) RecordUploadError(ctx context.Context, sha string, dest Dest, msg string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO upload_errors(sha256, endpoint, bucket, error, at) VALUES (?,?,?,?,?)
+		ON CONFLICT(sha256, endpoint, bucket) DO UPDATE SET error=excluded.error, at=excluded.at`, sha, dest.Endpoint, dest.Bucket, msg, now())
 	return err
 }
 
@@ -469,8 +513,9 @@ type Row struct {
 	UploadError string
 }
 
-// Rows streams every inventory row (present files first, by path).
-func (s *Store) Rows(ctx context.Context, includeMissing bool, fn func(Row) error) error {
+// Rows streams every inventory row (present files first, by path), with the
+// URL and upload error for dest.
+func (s *Store) Rows(ctx context.Context, includeMissing bool, dest Dest, fn func(Row) error) error {
 	q := `SELECT f.path, f.size, f.mtime_ns, COALESCE(f.sha256,''), COALESCE(f.format,''), COALESCE(f.vendor,''),
 	  COALESCE(f.scanner_model,''), COALESCE(f.scanner_serial,''), COALESCE(f.software,''), COALESCE(f.width,0),
 	  COALESCE(f.height,0), COALESCE(f.levels,0), COALESCE(f.mpp_x,0), COALESCE(f.mpp_y,0), COALESCE(f.magnification,0),
@@ -478,14 +523,14 @@ func (s *Store) Rows(ctx context.Context, includeMissing bool, fn func(Row) erro
 	  COALESCE(f.study_uid,''), COALESCE(f.series_uid,''), COALESCE(f.extra,''), COALESCE(f.warning,''),
 	  COALESCE(f.error,''), f.missing,
 	  CASE WHEN f.sha256 IS NULL THEN 0 ELSE (SELECT COUNT(*) FROM files g WHERE g.sha256 = f.sha256 AND g.missing = 0) END,
-	  COALESCE((SELECT o.url FROM objects o WHERE o.sha256 = f.sha256 ORDER BY o.uploaded_at DESC LIMIT 1), ''),
-	  COALESCE((SELECT e.error FROM upload_errors e WHERE e.sha256 = f.sha256), '')
+	  COALESCE((SELECT o.url FROM objects o WHERE o.sha256 = f.sha256 AND ` + destSQL("o") + ` ORDER BY o.uploaded_at DESC LIMIT 1), ''),
+	  COALESCE((SELECT e.error FROM upload_errors e WHERE e.sha256 = f.sha256 AND ` + destSQL("e") + ` ORDER BY e.at DESC LIMIT 1), '')
 	FROM files f`
 	if !includeMissing {
 		q += ` WHERE f.missing = 0`
 	}
 	q += ` ORDER BY f.missing, f.path`
-	rows, err := s.db.QueryContext(ctx, q)
+	rows, err := s.db.QueryContext(ctx, q, append(dest.args(), dest.args()...)...)
 	if err != nil {
 		return err
 	}
@@ -591,7 +636,8 @@ type Totals struct {
 	UploadErrors             int64
 }
 
-func (s *Store) Totals(ctx context.Context) (Totals, error) {
+// Totals summarises the present inventory; upload counts are for dest.
+func (s *Store) Totals(ctx context.Context, dest Dest) (Totals, error) {
 	var t Totals
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(size),0),
 		COALESCE(SUM(error IS NOT NULL),0), COALESCE(SUM(warning IS NOT NULL),0) FROM files WHERE missing = 0`).
@@ -608,9 +654,9 @@ func (s *Store) Totals(ctx context.Context) (Totals, error) {
 		return t, err
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT o.sha256) FROM objects o
-		WHERE o.sha256 IN (SELECT sha256 FROM files WHERE missing = 0)`).Scan(&t.UploadedUnique); err != nil {
+		WHERE o.sha256 IN (SELECT sha256 FROM files WHERE missing = 0) AND `+destSQL("o"), dest.args()...).Scan(&t.UploadedUnique); err != nil {
 		return t, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM upload_errors`).Scan(&t.UploadErrors)
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT e.sha256) FROM upload_errors e WHERE `+destSQL("e"), dest.args()...).Scan(&t.UploadErrors)
 	return t, err
 }

@@ -57,7 +57,7 @@ func TestUnreadableDirKeepsInventory(t *testing.T) {
 		t.Fatalf("unreadable=%d missing=%d, want 1 and 1", stats.Unreadable, stats.Missing)
 	}
 	missing := map[string]bool{}
-	if err := st.Rows(ctx, true, func(r store.Row) error { missing[r.Path] = r.Missing; return nil }); err != nil {
+	if err := st.Rows(ctx, true, store.Dest{}, func(r store.Row) error { missing[r.Path] = r.Missing; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if missing[hidden] {
@@ -102,7 +102,7 @@ func TestNarrowScanKeepsOutOfScopeFiles(t *testing.T) {
 		t.Fatalf("missing=%d, want 1", stats.Missing)
 	}
 	missing := map[string]bool{}
-	if err := st.Rows(ctx, true, func(r store.Row) error { missing[r.Path] = r.Missing; return nil }); err != nil {
+	if err := st.Rows(ctx, true, store.Dest{}, func(r store.Row) error { missing[r.Path] = r.Missing; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if missing[tif] || missing[snap] {

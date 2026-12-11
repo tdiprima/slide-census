@@ -229,7 +229,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		if err := writeReports(ctx, st, c); err != nil {
+		if err := writeReports(ctx, st, c, pusher.Dest()); err != nil {
 			return err
 		}
 		if pstats.Failed > 0 {
@@ -237,7 +237,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
-	return writeReports(ctx, st, c)
+	return writeReports(ctx, st, c, store.NewDest(po.Endpoint, po.Bucket))
 }
 
 func cmdPush(ctx context.Context, args []string) error {
@@ -274,7 +274,7 @@ func cmdPush(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := writeReports(ctx, st, c); err != nil {
+	if err := writeReports(ctx, st, c, p.Dest()); err != nil {
 		return err
 	}
 	if stats.Failed > 0 {
@@ -287,6 +287,8 @@ func cmdReport(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
 	var c common
 	c.register(fs)
+	endpoint := fs.String("endpoint", env("SLIDECENSUS_ENDPOINT", ""), "S3 endpoint whose upload status to report (empty = AWS)")
+	bucket := fs.String("bucket", env("SLIDECENSUS_BUCKET", ""), "bucket whose upload status to report (empty = any destination)")
 	if _, err := parseInterleaved(fs, args); err != nil {
 		return err
 	}
@@ -298,12 +300,12 @@ func cmdReport(ctx context.Context, args []string) error {
 		return err
 	}
 	defer st.Close()
-	return writeReports(ctx, st, c)
+	return writeReports(ctx, st, c, store.NewDest(*endpoint, *bucket))
 }
 
-func writeReports(ctx context.Context, st *store.Store, c common) error {
+func writeReports(ctx context.Context, st *store.Store, c common, dest store.Dest) error {
 	// Reports should still be written after an interrupted push.
-	files, err := report.Write(context.WithoutCancel(ctx), st, report.Options{OutDir: c.out, IncludeMissing: c.missing})
+	files, err := report.Write(context.WithoutCancel(ctx), st, report.Options{OutDir: c.out, IncludeMissing: c.missing, Dest: dest})
 	if err != nil {
 		return err
 	}

@@ -301,7 +301,7 @@ func TestChangedContentNeverPublished(t *testing.T) {
 				t.Fatalf("%s objects=%d aborts=%d", ps, len(s3.objects), s3.aborts)
 			}
 			var url, uerr string
-			if err := st.Rows(ctx, false, func(r store.Row) error { url, uerr = r.URL, r.UploadError; return nil }); err != nil {
+			if err := st.Rows(ctx, false, store.Dest{}, func(r store.Row) error { url, uerr = r.URL, r.UploadError; return nil }); err != nil {
 				t.Fatal(err)
 			}
 			if url != "" {
