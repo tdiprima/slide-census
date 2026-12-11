@@ -441,15 +441,9 @@ func (s *Store) RecordObject(ctx context.Context, sha string, size int64, endpoi
 	return tx.Commit()
 }
 
-// MarkBadObject records that the object at key failed verification. Its
-// metadata cannot be trusted, so it must be re-uploaded, never adopted, until
-// RecordObject records a verified copy.
-func (s *Store) MarkBadObject(ctx context.Context, endpoint, bucket, key string) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO bad_objects(endpoint, bucket, key, at) VALUES (?,?,?,?)
-		ON CONFLICT(endpoint, bucket, key) DO UPDATE SET at=excluded.at`, endpoint, bucket, key, now())
-	return err
-}
-
+// IsBadObject reports whether an older version recorded the object at key as
+// failing verification. Its metadata cannot be trusted until RecordObject
+// records a verified copy.
 func (s *Store) IsBadObject(ctx context.Context, endpoint, bucket, key string) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bad_objects WHERE endpoint = ? AND bucket = ? AND key = ?`,

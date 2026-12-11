@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"net/url"
@@ -264,7 +265,7 @@ func (p *Pusher) one(ctx context.Context, st *store.Store, c store.Candidate, st
 	u := p.URL(key)
 
 	// Already in the bucket (e.g. uploaded by another run or another machine)?
-	// Not if an earlier upload to this key failed verification: its metadata lies.
+	// Not if an older version recorded a failed verification there: its metadata lies.
 	bad, err := st.IsBadObject(ctx, p.endpointID(), p.opt.Bucket, key)
 	if err != nil {
 		return err
@@ -301,12 +302,14 @@ func (p *Pusher) one(ctx context.Context, st *store.Store, c store.Candidate, st
 		u.LeavePartsOnError = false
 	})
 
-	// Hash what we actually send, so a file modified since the scan is caught.
-	h := sha256.New()
+	// Hash what we actually send and refuse to finish the upload on a mismatch:
+	// the uploader then aborts, so wrong bytes are never published under this
+	// key with sha256 metadata that a later HEAD (any machine, any DB) would trust.
+	body := &verifyReader{r: f, h: sha256.New(), want: c.SHA256}
 	out, err := up.Upload(ctx, &s3.PutObjectInput{
 		Bucket:      aws.String(p.opt.Bucket),
 		Key:         aws.String(key),
-		Body:        io.TeeReader(f, h),
+		Body:        body,
 		ContentType: aws.String(contentType(key)),
 		Metadata: map[string]string{
 			metaSHA:       c.SHA256,
@@ -314,24 +317,36 @@ func (p *Pusher) one(ctx context.Context, st *store.Store, c store.Candidate, st
 			"wsi-format":  c.Format,
 		},
 	})
+	if body.mismatch != nil {
+		return fmt.Errorf("%w; nothing uploaded, re-run the scan", body.mismatch)
+	}
 	if err != nil {
 		return err
-	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != c.SHA256 {
-		bg := context.WithoutCancel(ctx)
-		verr := fmt.Errorf("content changed since scan (sha256 %s, expected %s)", got, c.SHA256)
-		// Record the bad object before deleting, so a failed or interrupted delete
-		// can never let a later push adopt it by its (wrong) sha256 metadata.
-		markErr := st.MarkBadObject(bg, p.endpointID(), p.opt.Bucket, key)
-		if _, err := p.client.DeleteObject(bg, &s3.DeleteObjectInput{Bucket: aws.String(p.opt.Bucket), Key: aws.String(key)}); err != nil {
-			if markErr != nil {
-				return fmt.Errorf("%w; cannot remove bad object %s: %v; cannot record it either: %v; delete it by hand", verr, key, err, markErr)
-			}
-			return fmt.Errorf("%w; cannot remove bad object %s: %v; it will be overwritten on the next push, re-run the scan", verr, key, err)
-		}
-		return fmt.Errorf("%w; object removed, re-run the scan", verr)
 	}
 	atomic.AddInt64(&stats.Uploaded, 1)
 	atomic.AddInt64(&stats.BytesUploaded, c.Size)
 	return st.RecordObject(context.WithoutCancel(ctx), c.SHA256, c.Size, p.endpointID(), p.opt.Bucket, key, u, strings.Trim(aws.ToString(out.ETag), `"`))
+}
+
+// verifyReader hashes everything read through it and, at EOF, returns an error
+// instead of io.EOF if the hash is not want. The uploader reads the body to EOF
+// before it sends the last PutObject or CompleteMultipartUpload, so a mismatch
+// aborts the upload before any object becomes visible.
+type verifyReader struct {
+	r        io.Reader
+	h        hash.Hash
+	want     string
+	mismatch error
+}
+
+func (v *verifyReader) Read(b []byte) (int, error) {
+	n, err := v.r.Read(b)
+	v.h.Write(b[:n])
+	if err == io.EOF {
+		if got := hex.EncodeToString(v.h.Sum(nil)); got != v.want {
+			v.mismatch = fmt.Errorf("content changed since scan (sha256 %s, expected %s)", got, v.want)
+			return n, v.mismatch
+		}
+	}
+	return n, err
 }

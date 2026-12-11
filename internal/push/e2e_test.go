@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/csv"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,13 +22,16 @@ import (
 	"slidecensus/internal/store"
 )
 
-// fakeS3 implements just enough of the S3 API (path-style) for single-part uploads.
+// fakeS3 implements just enough of the S3 API (path-style) for single-part
+// and multipart uploads.
 type fakeS3 struct {
 	mu      sync.Mutex
 	objects map[string][]byte
 	meta    map[string]string // key -> sha256 metadata
 	puts    int
-	failDel bool // DELETE returns 500 and leaves the object
+	parts   map[int][]byte // the one multipart upload in flight
+	mpMeta  string
+	aborts  int
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +43,31 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := parts[1]
+	q := r.URL.Query()
+	switch {
+	case r.Method == http.MethodPost && q.Has("uploads"):
+		f.parts, f.mpMeta = map[int][]byte{}, r.Header.Get("x-amz-meta-sha256")
+		fmt.Fprintf(w, `<InitiateMultipartUploadResult><Bucket>slides</Bucket><Key>%s</Key><UploadId>u1</UploadId></InitiateMultipartUploadResult>`, key)
+		return
+	case r.Method == http.MethodPut && q.Has("partNumber"):
+		n, _ := strconv.Atoi(q.Get("partNumber"))
+		f.parts[n], _ = io.ReadAll(r.Body)
+		w.Header().Set("ETag", `"p"`)
+		return
+	case r.Method == http.MethodPost && q.Has("uploadId"):
+		var b []byte
+		for n := 1; n <= len(f.parts); n++ {
+			b = append(b, f.parts[n]...)
+		}
+		f.objects[key], f.meta[key], f.parts = b, f.mpMeta, nil
+		fmt.Fprintf(w, `<CompleteMultipartUploadResult><Key>%s</Key><ETag>"etag"</ETag></CompleteMultipartUploadResult>`, key)
+		return
+	case r.Method == http.MethodDelete && q.Has("uploadId"):
+		f.parts = nil
+		f.aborts++
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	switch r.Method {
 	case http.MethodHead:
 		b, ok := f.objects[key]
@@ -58,10 +87,6 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"etag"`)
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
-		if f.failDel {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
 		delete(f.objects, key)
 		w.WriteHeader(http.StatusNoContent)
 	default:
@@ -227,54 +252,65 @@ func TestScanPushReport(t *testing.T) {
 	}
 }
 
-// A file changed (same size) between scan and push, and the bad upload cannot
-// be deleted. The next push must not adopt that object by its sha256 metadata.
-func TestBadUploadNotAdoptedWhenDeleteFails(t *testing.T) {
+// A file changed since the scan must never become visible in the bucket, so no
+// HEAD (from any machine or database) can adopt it by its sha256 metadata.
+func TestChangedContentNeverPublished(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
 	t.Setenv("AWS_MAX_ATTEMPTS", "1")
-	ctx := context.Background()
+	big := append([]byte("II*\x00"), bytes.Repeat([]byte("slide"), 6<<20/5)...) // > one 5 MiB part: multipart
+	bigChanged := bytes.Clone(big)
+	bigChanged[len(bigChanged)-1] ^= 1
+	for _, tc := range []struct {
+		name          string
+		before, after []byte
+		aborts        int
+	}{
+		{"single-part", tinySVS("SS1"), tinySVS("SS2"), 0}, // same size, different bytes
+		{"multipart", big, bigChanged, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			path := filepath.Join(root, "case.svs")
+			write(t, path, tc.before)
+			st, err := store.Open(filepath.Join(t.TempDir(), "inv.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if _, err := scan.Run(ctx, st, scan.Options{Roots: []string{root}, Extensions: scan.DefaultExtensions}); err != nil {
+				t.Fatal(err)
+			}
+			write(t, path, tc.after)
 
-	root := t.TempDir()
-	path := filepath.Join(root, "case.svs")
-	write(t, path, tinySVS("SS1"))
-	st, err := store.Open(filepath.Join(t.TempDir(), "inv.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	if _, err := scan.Run(ctx, st, scan.Options{Roots: []string{root}, Extensions: scan.DefaultExtensions}); err != nil {
-		t.Fatal(err)
-	}
-	write(t, path, tinySVS("SS2")) // same size, different bytes
-
-	s3 := &fakeS3{objects: map[string][]byte{}, meta: map[string]string{}, failDel: true}
-	srv := httptest.NewServer(s3)
-	defer srv.Close()
-	p, err := push.New(ctx, push.Options{Endpoint: srv.URL, Bucket: "slides", PathStyle: true, Workers: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for run := 1; run <= 2; run++ {
-		ps, err := p.Run(ctx, st)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ps.Failed != 1 || ps.AlreadyThere != 0 || s3.puts != run {
-			t.Fatalf("run %d: %s puts=%d", run, ps, s3.puts)
-		}
-	}
-	var url, uerr string
-	if err := st.Rows(ctx, false, func(r store.Row) error { url, uerr = r.URL, r.UploadError; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if url != "" {
-		t.Errorf("bad object recorded as uploaded: %s", url)
-	}
-	if !strings.Contains(uerr, "cannot remove bad object") {
-		t.Errorf("delete failure not surfaced: %q", uerr)
+			s3 := &fakeS3{objects: map[string][]byte{}, meta: map[string]string{}}
+			srv := httptest.NewServer(s3)
+			defer srv.Close()
+			p, err := push.New(ctx, push.Options{Endpoint: srv.URL, Bucket: "slides", PathStyle: true, Workers: 1, PartSize: 5 << 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ps, err := p.Run(ctx, st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ps.Failed != 1 || ps.Uploaded != 0 || len(s3.objects) != 0 || s3.aborts != tc.aborts {
+				t.Fatalf("%s objects=%d aborts=%d", ps, len(s3.objects), s3.aborts)
+			}
+			var url, uerr string
+			if err := st.Rows(ctx, false, func(r store.Row) error { url, uerr = r.URL, r.UploadError; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if url != "" {
+				t.Errorf("bad object recorded as uploaded: %s", url)
+			}
+			if !strings.Contains(uerr, "content changed since scan") {
+				t.Errorf("mismatch not surfaced: %q", uerr)
+			}
+		})
 	}
 }
 
