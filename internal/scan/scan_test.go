@@ -67,3 +67,48 @@ func TestUnreadableDirKeepsInventory(t *testing.T) {
 		t.Error("deleted slide was not marked missing")
 	}
 }
+
+// A narrower rescan (--ext, excludes) must not mark files outside its scope
+// missing; files really deleted still must be.
+func TestNarrowScanKeepsOutOfScopeFiles(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	tif, snap, del := filepath.Join(root, "a.tif"), filepath.Join(root, "old", "b.svs"), filepath.Join(root, "gone.tif")
+	for _, p := range []string{tif, snap, del} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("II*\x00"+p), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "inv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := Run(ctx, st, Options{Roots: []string{root}, Extensions: DefaultExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(del); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := Run(ctx, st, Options{Roots: []string{root}, Extensions: []string{"svs"}, Excludes: []string{"old"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Missing != 1 {
+		t.Fatalf("missing=%d, want 1", stats.Missing)
+	}
+	missing := map[string]bool{}
+	if err := st.Rows(ctx, true, func(r store.Row) error { missing[r.Path] = r.Missing; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if missing[tif] || missing[snap] {
+		t.Errorf("out-of-scope file marked missing: %v", missing)
+	}
+	if !missing[del] {
+		t.Error("deleted file was not marked missing")
+	}
+}

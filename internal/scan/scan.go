@@ -150,9 +150,20 @@ func Run(ctx context.Context, st *store.Store, opt Options) (*Stats, error) {
 	if len(unreadable) > 0 {
 		opt.Log.Printf("warning: %d paths could not be read; inventory under them is kept, not marked missing", len(unreadable))
 	}
-	missing, err := st.FinishScan(scanID, roots, unreadable)
+	missing, err := st.FinishScan(scanID, roots, unreadable, gone)
 	stats.Missing = missing
 	return stats, err
+}
+
+// gone reports whether an inventoried file the walk did not see is really
+// absent. A file still there was only outside this scan's scope (--ext,
+// excludes); a stat error other than not-exist means we cannot tell, so keep it.
+func gone(path string) bool {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	return !fi.Mode().IsRegular()
 }
 
 func excluded(name string, patterns []string) bool {

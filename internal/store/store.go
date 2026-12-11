@@ -198,7 +198,9 @@ func (s *Store) StartScan(roots []string) (int64, error) {
 // FinishScan marks files under roots that this scan did not see as missing,
 // and returns how many were marked. Files at or under an unreadable path are
 // left alone: the scan could not see them, which does not mean they are gone.
-func (s *Store) FinishScan(scanID int64, roots, unreadable []string) (int64, error) {
+// So are unseen files for which gone returns false: they were out of this
+// scan's scope (extension filter, exclusions), not absent.
+func (s *Store) FinishScan(scanID int64, roots, unreadable []string, gone func(path string) bool) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -219,7 +221,7 @@ func (s *Store) FinishScan(scanID int64, roots, unreadable []string) (int64, err
 				rows.Close()
 				return 0, err
 			}
-			if !under(p, unreadable) {
+			if !under(p, unreadable) && gone(p) {
 				unseen = append(unseen, p)
 			}
 		}
