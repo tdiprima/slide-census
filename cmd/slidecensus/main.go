@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -49,6 +50,9 @@ func main() {
 	log.SetPrefix("")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// After the first Ctrl-C, restore default handling so a second one exits at once
+	// (partial reports are written atomically, so a kill mid-write leaves old ones intact).
+	go func() { <-ctx.Done(); stop() }()
 
 	args := os.Args[1:]
 	cmd := "run"
@@ -115,10 +119,23 @@ type common struct {
 }
 
 func (c *common) register(fs *flag.FlagSet) {
-	fs.StringVar(&c.db, "db", "slidecensus.db", "inventory database (SQLite); keep it between runs for incremental scans")
-	fs.StringVar(&c.out, "out", "slidecensus-report", "directory for inventory.csv, inventory.jsonl, duplicates.csv, summary.md")
+	fs.StringVar(&c.db, "db", nextToBinary("slidecensus.db"), "inventory database (SQLite); keep it between runs for incremental scans")
+	fs.StringVar(&c.out, "out", nextToBinary("slidecensus-report"), "directory for inventory.csv, inventory.jsonl, duplicates.csv, summary.md")
 	fs.BoolVar(&c.missing, "include-missing", false, "include files no longer found on storage in reports")
 	fs.DurationVar(&c.progress, "progress", 30*time.Second, "progress log interval (0 disables)")
+}
+
+// nextToBinary puts the database and reports beside the binary, not in
+// whatever directory (often a slide share) the command was run from.
+func nextToBinary(name string) string {
+	exe, err := os.Executable()
+	if err != nil {
+		return name
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	return filepath.Join(filepath.Dir(exe), name)
 }
 
 // registerPush adds push flags and returns the part size flag (MiB).
@@ -210,6 +227,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	so.Excludes = append(append([]string{}, scan.DefaultExcludes...), excludes...)
 	so.ProgressEvery, so.Log = c.progress, log.Default()
 
+	dest := store.NewDest(po.Endpoint, po.Bucket)
 	start := time.Now()
 	log.Printf("scanning %s", strings.Join(roots, ", "))
 	sstats, err := scan.Run(ctx, st, so)
@@ -217,7 +235,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		log.Printf("scan finished in %s: %s", time.Since(start).Round(time.Second), sstats)
 	}
 	if err != nil {
-		return err
+		return reportIfInterrupted(ctx, st, c, dest, err)
 	}
 
 	if pusher != nil {
@@ -227,9 +245,9 @@ func cmdRun(ctx context.Context, args []string) error {
 			log.Printf("push finished in %s: %s", time.Since(pstart).Round(time.Second), pstats)
 		}
 		if err != nil {
-			return err
+			return reportIfInterrupted(ctx, st, c, dest, err)
 		}
-		if err := writeReports(ctx, st, c, pusher.Dest()); err != nil {
+		if err := writeReports(ctx, st, c, dest); err != nil {
 			return err
 		}
 		if pstats.Failed > 0 {
@@ -237,7 +255,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
-	return writeReports(ctx, st, c, store.NewDest(po.Endpoint, po.Bucket))
+	return writeReports(ctx, st, c, dest)
 }
 
 func cmdPush(ctx context.Context, args []string) error {
@@ -272,7 +290,7 @@ func cmdPush(ctx context.Context, args []string) error {
 		log.Printf("push finished in %s: %s", time.Since(start).Round(time.Second), stats)
 	}
 	if err != nil {
-		return err
+		return reportIfInterrupted(ctx, st, c, p.Dest(), err)
 	}
 	if err := writeReports(ctx, st, c, p.Dest()); err != nil {
 		return err
@@ -301,6 +319,19 @@ func cmdReport(ctx context.Context, args []string) error {
 	}
 	defer st.Close()
 	return writeReports(ctx, st, c, store.NewDest(*endpoint, *bucket))
+}
+
+// reportIfInterrupted writes partial reports when the run was stopped by
+// Ctrl-C or SIGTERM, then returns err unchanged.
+func reportIfInterrupted(ctx context.Context, st *store.Store, c common, dest store.Dest, err error) error {
+	if ctx.Err() == nil {
+		return err
+	}
+	log.Print("interrupted; writing partial reports (Ctrl-C again to skip)")
+	if rerr := writeReports(ctx, st, c, dest); rerr != nil {
+		log.Printf("error: partial reports: %v", rerr)
+	}
+	return err
 }
 
 func writeReports(ctx context.Context, st *store.Store, c common, dest store.Dest) error {

@@ -33,11 +33,34 @@ state magnification, it is estimated from µm/pixel (0.25 → 40x, 0.5 → 20x) 
 flagged `magnification_estimated=true`. DICOM slides are multi-file: each file
 is one row, and `dicom_series_uid` groups the files of one slide.
 
+## Build
+
+Building needs Go 1.26 or newer. The binary itself needs nothing.
+
+| Build on | Command | Output | Run it on |
+|---|---|---|---|
+| Linux (e.g. Ubuntu) | `make build` | `bin/slidecensus` | the same machine |
+| macOS | `make build` | `bin/slidecensus` | the same Mac |
+| macOS, for Linux servers | `make linux` | `bin/slidecensus-linux-amd64`, `bin/slidecensus-linux-arm64` | Intel/AMD (`amd64`) or ARM (`arm64`) Linux |
+
+`make build` targets the machine it runs on. There is no `ubuntu` target:
+on Ubuntu, use `make build`. To deploy a binary built on a Mac, copy it to the
+server:
+
+```sh
+make linux
+scp bin/slidecensus-linux-amd64 user@server:/opt/slidecensus/slidecensus
+```
+
+Run `uname -m` on the server to pick the binary: `x86_64` needs `amd64`, and
+`aarch64` needs `arm64`.
+
+Put the binary in its own folder, such as `/opt/slidecensus/`. The database
+(`slidecensus.db`) and reports (`slidecensus-report/`) are created next to it.
+
 ## Usage
 
 ```sh
-make build            # -> bin/slidecensus  (make linux for amd64+arm64 static binaries)
-
 # Default: scan, push unique slides to S3/VAST, write reports
 export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
 slidecensus /mnt/pathology /mnt/labshare \
@@ -62,8 +85,8 @@ standard AWS chain (env vars, `AWS_PROFILE`, `~/.aws/credentials`).
 | Flag | Default | |
 |---|---|---|
 | `--report-only` | off | Scan and report; upload nothing |
-| `--db` | `slidecensus.db` | Inventory database. Keep it between runs |
-| `--out` | `slidecensus-report/` | Report directory |
+| `--db` | `slidecensus.db` next to the binary | Inventory database. Keep it between runs |
+| `--out` | `slidecensus-report/` next to the binary | Report directory |
 | `--workers` | min(CPUs, 8) | Files hashed in parallel. Raise it for parallel filesystems such as VAST, GPFS or Lustre |
 | `--ext` | `svs,ndpi,tif,tiff,dcm` | Extensions to consider |
 | `--sniff-all` | off | Inspect every file. Finds extensionless DICOM, but is slower |
@@ -106,7 +129,7 @@ standard AWS chain (env vars, `AWS_PROFILE`, `~/.aws/credentials`).
    `AbortIncompleteMultipartUpload` lifecycle rule on the bucket cleans them
    up. Objects carry
    `x-amz-meta-sha256` and `x-amz-meta-source-name`.
-4. **Report.** Writes to `--out`. The `url`, `upload_error` and upload totals
+4. **Report.** Writes to `--out`. Ctrl-C writes partial reports before exiting. The `url`, `upload_error` and upload totals
    are for one destination: the one just pushed to, or `--endpoint` /
    `--bucket` for `report`. Without `--bucket`, any destination counts.
    - `inventory.csv` / `inventory.jsonl`: one row per file, with
