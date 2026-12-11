@@ -1,4 +1,4 @@
-# slidecensus
+# slide-census
 
 Inventory every whole-slide image across lab storage, then push the unique
 ones to S3-compatible object storage (VAST, AWS S3, MinIO, Ceph). Each file is
@@ -81,14 +81,26 @@ standard AWS chain (env vars, `AWS_PROFILE`, `~/.aws/credentials`).
    header for metadata, then streams the whole file through SHA-256. Results
    go to SQLite in batches.
 2. **Incremental.** On a re-run, files whose size and mtime haven't changed
-   are not re-hashed. Files that have disappeared are marked `missing`.
+   are not re-hashed. Files that have disappeared are marked `missing`, but
+   only after a complete scan: an interrupted or cancelled scan marks
+   nothing. Files under a directory the scan can't read are kept, not marked
+   missing, and the scan summary counts these paths as `unreadable`.
    Ctrl-C is safe: re-run the same command to resume.
 3. **Push.** Each unique checksum is uploaded once, to
-   `<prefix>/<sha[0:2]>/<sha256><ext>`. Because keys are content-addressed,
+   `<prefix>/<sha[0:2]>/<sha256><ext>`. `<ext>` comes from the detected
+   format, not the file name (`.svs`, `.ndpi`, `.ome.tiff`, `.dcm`, `.tiff`,
+   `.bif`), so the same content named `.tif` and `.tiff` is one object.
+   Content already uploaded under another extension is not uploaded again.
+   Because keys are content-addressed,
    duplicates across labs collapse to one object, and re-runs skip anything
    already in the bucket. This check is local, then `HEAD` against the bucket.
+   Upload records belong to an endpoint: the same bucket name on a different
+   `--endpoint` is a separate destination. Records from before endpoint
+   tracking are re-checked with one `HEAD` each, not re-uploaded.
    The bytes are re-hashed while they upload. If a file changed after the
-   scan, the object is deleted and an error is recorded. Objects carry
+   scan, the object is deleted and an error is recorded. If the delete
+   fails, the error says so, and the next push re-uploads to that key
+   instead of trusting the bad object. Objects carry
    `x-amz-meta-sha256` and `x-amz-meta-source-name`.
 4. **Report.** Writes to `--out`:
    - `inventory.csv` / `inventory.jsonl`: one row per file, with
@@ -109,3 +121,5 @@ make test     # go vet + go test -race
 Tests build synthetic SVS, NDPI, OME-TIFF, BigTIFF and DICOM files. An
 end-to-end test runs scan → push → rescan → report against an in-process fake
 S3 server.
+
+<br>
