@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS files_sha256 ON files(sha256);
 CREATE TABLE IF NOT EXISTS objects (
+  endpoint TEXT NOT NULL,
   bucket TEXT NOT NULL,
   key TEXT NOT NULL,
   sha256 TEXT NOT NULL,
@@ -59,7 +60,7 @@ CREATE TABLE IF NOT EXISTS objects (
   url TEXT NOT NULL,
   etag TEXT,
   uploaded_at TEXT NOT NULL,
-  PRIMARY KEY (bucket, key)
+  PRIMARY KEY (endpoint, bucket, key)
 );
 CREATE INDEX IF NOT EXISTS objects_sha256 ON objects(sha256);
 CREATE TABLE IF NOT EXISTS upload_errors (
@@ -80,11 +81,49 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	if _, err := db.Exec(schema); err != nil {
+	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 	return &Store{db: db}, nil
+}
+
+// LegacyEndpoint marks objects recorded before uploads were scoped by
+// endpoint. It never matches a real endpoint, so those objects are re-checked
+// with a HEAD request on the next push instead of being trusted blindly.
+const LegacyEndpoint = "legacy"
+
+// migrate creates the schema and upgrades an objects table keyed only by
+// (bucket, key) to one keyed by (endpoint, bucket, key).
+func migrate(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var hasObjects, hasEndpoint int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'objects'`).Scan(&hasObjects); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('objects') WHERE name = 'endpoint'`).Scan(&hasEndpoint); err != nil {
+		return err
+	}
+	legacy := hasObjects > 0 && hasEndpoint == 0
+	if legacy {
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS objects_sha256; ALTER TABLE objects RENAME TO objects_v1`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	if legacy {
+		if _, err := tx.Exec(`INSERT INTO objects(endpoint, bucket, key, sha256, size, url, etag, uploaded_at)
+			SELECT ?, bucket, key, sha256, size, url, etag, uploaded_at FROM objects_v1; DROP TABLE objects_v1`, LegacyEndpoint); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -327,22 +366,24 @@ func (s *Store) UploadCandidates(ctx context.Context) ([]Candidate, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) HasObject(ctx context.Context, bucket, key, sha string) (bool, error) {
+// HasObject reports whether sha was recorded at key in bucket on endpoint.
+// The same bucket name on another endpoint is a different destination.
+func (s *Store) HasObject(ctx context.Context, endpoint, bucket, key, sha string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM objects WHERE bucket = ? AND key = ? AND sha256 = ?`,
-		bucket, key, sha).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM objects WHERE endpoint = ? AND bucket = ? AND key = ? AND sha256 = ?`,
+		endpoint, bucket, key, sha).Scan(&n)
 	return n > 0, err
 }
 
-func (s *Store) RecordObject(ctx context.Context, sha string, size int64, bucket, key, url, etag string) error {
+func (s *Store) RecordObject(ctx context.Context, sha string, size int64, endpoint, bucket, key, url, etag string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO objects(bucket, key, sha256, size, url, etag, uploaded_at) VALUES (?,?,?,?,?,?,?)
-		ON CONFLICT(bucket, key) DO UPDATE SET sha256=excluded.sha256, size=excluded.size, url=excluded.url,
-		etag=excluded.etag, uploaded_at=excluded.uploaded_at`, bucket, key, sha, size, url, etag, now()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO objects(endpoint, bucket, key, sha256, size, url, etag, uploaded_at) VALUES (?,?,?,?,?,?,?,?)
+		ON CONFLICT(endpoint, bucket, key) DO UPDATE SET sha256=excluded.sha256, size=excluded.size, url=excluded.url,
+		etag=excluded.etag, uploaded_at=excluded.uploaded_at`, endpoint, bucket, key, sha, size, url, etag, now()); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM upload_errors WHERE sha256 = ?`, sha); err != nil {

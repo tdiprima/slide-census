@@ -133,6 +133,9 @@ func objectExt(c store.Candidate) string {
 	return ext
 }
 
+// endpointID names the S3 service objects are recorded against; empty means AWS.
+func (p *Pusher) endpointID() string { return strings.TrimRight(p.opt.Endpoint, "/") }
+
 // URL returns the HTTP reference recorded for a key.
 func (p *Pusher) URL(key string) string {
 	segs := strings.Split(key, "/")
@@ -175,7 +178,7 @@ func (p *Pusher) Run(ctx context.Context, st *store.Store) (*Stats, error) {
 	stats := &Stats{}
 	var todo []store.Candidate
 	for _, c := range cands {
-		ok, err := st.HasObject(ctx, p.opt.Bucket, p.Key(c), c.SHA256)
+		ok, err := st.HasObject(ctx, p.endpointID(), p.opt.Bucket, p.Key(c), c.SHA256)
 		if err != nil {
 			return nil, err
 		}
@@ -252,7 +255,7 @@ func (p *Pusher) one(ctx context.Context, st *store.Store, c store.Candidate, st
 	if h, err := p.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(p.opt.Bucket), Key: aws.String(key)}); err == nil {
 		if aws.ToInt64(h.ContentLength) == c.Size && h.Metadata[metaSHA] == c.SHA256 {
 			atomic.AddInt64(&stats.AlreadyThere, 1)
-			return st.RecordObject(ctx, c.SHA256, c.Size, p.opt.Bucket, key, u, strings.Trim(aws.ToString(h.ETag), `"`))
+			return st.RecordObject(ctx, c.SHA256, c.Size, p.endpointID(), p.opt.Bucket, key, u, strings.Trim(aws.ToString(h.ETag), `"`))
 		}
 	}
 
@@ -301,5 +304,5 @@ func (p *Pusher) one(ctx context.Context, st *store.Store, c store.Candidate, st
 	}
 	atomic.AddInt64(&stats.Uploaded, 1)
 	atomic.AddInt64(&stats.BytesUploaded, c.Size)
-	return st.RecordObject(context.WithoutCancel(ctx), c.SHA256, c.Size, p.opt.Bucket, key, u, strings.Trim(aws.ToString(out.ETag), `"`))
+	return st.RecordObject(context.WithoutCancel(ctx), c.SHA256, c.Size, p.endpointID(), p.opt.Bucket, key, u, strings.Trim(aws.ToString(out.ETag), `"`))
 }
