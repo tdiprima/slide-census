@@ -125,6 +125,31 @@ func TestBigTIFFGenericEstimatesMagnification(t *testing.T) {
 	}
 }
 
+func TestBigTIFFHugeCountDoesNotPanic(t *testing.T) {
+	// count 2^61 with 8-byte RATIONALs wraps count*size to 0 without a guard.
+	var b []byte
+	le := binary.LittleEndian
+	b = append(b, "II+\x00"...)
+	b = le.AppendUint16(b, 8)
+	b = le.AppendUint16(b, 0)
+	b = le.AppendUint64(b, 16)
+	b = le.AppendUint64(b, 3)
+	for _, e := range []struct {
+		tag, typ uint16
+		count    uint64
+		val      uint64
+	}{{256, 16, 1, 1000}, {257, 16, 1, 800}, {282, 5, 1 << 61, 0}} {
+		b = le.AppendUint16(b, e.tag)
+		b = le.AppendUint16(b, e.typ)
+		b = le.AppendUint64(b, e.count)
+		b = le.AppendUint64(b, e.val)
+	}
+	b = le.AppendUint64(b, 0)
+	if _, err := Inspect(bytes.NewReader(b), int64(len(b))); err != nil && !errors.Is(err, ErrNotWSI) {
+		t.Logf("Inspect: %v", err) // any result but a panic is fine
+	}
+}
+
 func TestPlainTIFFIgnoresDPI(t *testing.T) {
 	i := inspect(t, buildTIFF([]tTag{longTag(256, 640), longTag(257, 480), rationalTag(282, 72, 1), rationalTag(283, 72, 1), shortTag(296, 2)}))
 	if i.MPPX != 0 || i.Magnification != 0 {

@@ -200,10 +200,10 @@ func (d *ifd) value(tag uint16) ([]byte, tiffEntry, bool) {
 	if ts == 0 || e.count == 0 {
 		return nil, e, false
 	}
-	n := e.count * ts
-	if n > maxValueBytes {
+	if e.count > maxValueBytes/ts { // check before multiplying: a huge BigTIFF count wraps to a small n
 		return nil, e, false
 	}
+	n := e.count * ts
 	if n <= uint64(len(e.inline)) {
 		return e.inline[:n], e, true
 	}
@@ -223,7 +223,7 @@ func (d *ifd) value(tag uint16) ([]byte, tiffEntry, bool) {
 			off = cand
 		}
 	}
-	if off+n > uint64(t.size) {
+	if n > uint64(t.size) || off > uint64(t.size)-n { // off+n could wrap
 		return nil, e, false
 	}
 	b, err := readFull(t.r, int64(off), int(n))
