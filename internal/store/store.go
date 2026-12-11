@@ -1,0 +1,514 @@
+// Package store keeps the inventory in a SQLite database so scans are
+// incremental (unchanged files are not re-hashed) and pushes are resumable.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // pure-Go SQLite driver: no cgo
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS scans (
+  id INTEGER PRIMARY KEY,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  roots TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS files (
+  path TEXT PRIMARY KEY,
+  size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  sha256 TEXT,
+  format TEXT,
+  vendor TEXT,
+  scanner_model TEXT,
+  scanner_serial TEXT,
+  software TEXT,
+  width INTEGER,
+  height INTEGER,
+  levels INTEGER,
+  mpp_x REAL,
+  mpp_y REAL,
+  magnification REAL,
+  mag_estimated INTEGER,
+  compression TEXT,
+  tiled INTEGER,
+  acquired_at TEXT,
+  study_uid TEXT,
+  series_uid TEXT,
+  extra TEXT,
+  warning TEXT,
+  error TEXT,
+  hashed_at TEXT,
+  last_seen_scan INTEGER,
+  missing INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS files_sha256 ON files(sha256);
+CREATE TABLE IF NOT EXISTS objects (
+  bucket TEXT NOT NULL,
+  key TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  url TEXT NOT NULL,
+  etag TEXT,
+  uploaded_at TEXT NOT NULL,
+  PRIMARY KEY (bucket, key)
+);
+CREATE INDEX IF NOT EXISTS objects_sha256 ON objects(sha256);
+CREATE TABLE IF NOT EXISTS upload_errors (
+  sha256 TEXT PRIMARY KEY,
+  error TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+`
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(8)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func now() string { return time.Now().UTC().Format(time.RFC3339) }
+
+// FileRecord is one row of the inventory.
+type FileRecord struct {
+	Path          string
+	Size          int64
+	MtimeNs       int64
+	SHA256        string
+	Format        string
+	Vendor        string
+	ScannerModel  string
+	ScannerSerial string
+	Software      string
+	Width         int64
+	Height        int64
+	Levels        int
+	MPPX          float64
+	MPPY          float64
+	Magnification float64
+	MagEstimated  bool
+	Compression   string
+	Tiled         bool
+	AcquiredAt    string
+	StudyUID      string
+	SeriesUID     string
+	Extra         map[string]string
+	Warning       string // metadata could not be fully parsed; file is still hashed and pushed
+	Error         string // file could not be read; not hashed, not pushed
+}
+
+// Prior is what an earlier scan recorded for a path.
+type Prior struct {
+	Size, MtimeNs int64
+	SHA256        string
+	HadError      bool
+}
+
+func (s *Store) Lookup(ctx context.Context, path string) (Prior, bool, error) {
+	var p Prior
+	var sha, errStr sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT size, mtime_ns, sha256, error FROM files WHERE path = ?`, path).
+		Scan(&p.Size, &p.MtimeNs, &sha, &errStr)
+	if err == sql.ErrNoRows {
+		return p, false, nil
+	}
+	if err != nil {
+		return p, false, err
+	}
+	p.SHA256, p.HadError = sha.String, errStr.Valid && errStr.String != ""
+	return p, true, nil
+}
+
+func (s *Store) StartScan(roots []string) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO scans(started_at, roots) VALUES(?, ?)`, now(), strings.Join(roots, "\n"))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// FinishScan marks files under roots that this scan did not see as missing,
+// and returns how many were marked.
+func (s *Store) FinishScan(scanID int64, roots []string) (int64, error) {
+	var total int64
+	for _, root := range roots {
+		prefix := strings.TrimSuffix(root, "/") + "/"
+		res, err := s.db.Exec(`UPDATE files SET missing = 1
+			WHERE missing = 0 AND (last_seen_scan IS NULL OR last_seen_scan <> ?)
+			AND (path = ? OR substr(path, 1, length(?)) = ?)`, scanID, root, prefix, prefix)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	_, err := s.db.Exec(`UPDATE scans SET finished_at = ? WHERE id = ?`, now(), scanID)
+	return total, err
+}
+
+// Writer batches inventory writes into transactions. Safe for concurrent use.
+type Writer struct {
+	s      *Store
+	scanID int64
+	mu     sync.Mutex
+	puts   []FileRecord
+	touch  []string
+}
+
+const batchSize = 500
+
+func (s *Store) NewWriter(scanID int64) *Writer { return &Writer{s: s, scanID: scanID} }
+
+func (w *Writer) Put(r FileRecord) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.puts = append(w.puts, r)
+	if len(w.puts)+len(w.touch) >= batchSize {
+		return w.flushLocked()
+	}
+	return nil
+}
+
+// Touch records that an unchanged file was seen in this scan.
+func (w *Writer) Touch(path string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.touch = append(w.touch, path)
+	if len(w.puts)+len(w.touch) >= batchSize {
+		return w.flushLocked()
+	}
+	return nil
+}
+
+func (w *Writer) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.flushLocked()
+}
+
+const upsertSQL = `INSERT INTO files (path, size, mtime_ns, sha256, format, vendor, scanner_model, scanner_serial,
+  software, width, height, levels, mpp_x, mpp_y, magnification, mag_estimated, compression, tiled, acquired_at,
+  study_uid, series_uid, extra, warning, error, hashed_at, last_seen_scan, missing)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns, sha256=excluded.sha256,
+  format=excluded.format, vendor=excluded.vendor, scanner_model=excluded.scanner_model,
+  scanner_serial=excluded.scanner_serial, software=excluded.software, width=excluded.width,
+  height=excluded.height, levels=excluded.levels, mpp_x=excluded.mpp_x, mpp_y=excluded.mpp_y,
+  magnification=excluded.magnification, mag_estimated=excluded.mag_estimated,
+  compression=excluded.compression, tiled=excluded.tiled, acquired_at=excluded.acquired_at,
+  study_uid=excluded.study_uid, series_uid=excluded.series_uid, extra=excluded.extra,
+  warning=excluded.warning, error=excluded.error, hashed_at=excluded.hashed_at,
+  last_seen_scan=excluded.last_seen_scan, missing=0`
+
+func (w *Writer) flushLocked() error {
+	if len(w.puts) == 0 && len(w.touch) == 0 {
+		return nil
+	}
+	tx, err := w.s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	up, err := tx.Prepare(upsertSQL)
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	ts := now()
+	for _, r := range w.puts {
+		var extra any
+		if len(r.Extra) > 0 {
+			b, _ := json.Marshal(r.Extra)
+			extra = string(b)
+		}
+		var hashedAt any
+		if r.SHA256 != "" {
+			hashedAt = ts
+		}
+		if _, err := up.Exec(r.Path, r.Size, r.MtimeNs, nullStr(r.SHA256), nullStr(r.Format), nullStr(r.Vendor),
+			nullStr(r.ScannerModel), nullStr(r.ScannerSerial), nullStr(r.Software), nullInt(r.Width), nullInt(r.Height),
+			nullInt(int64(r.Levels)), nullFloat(r.MPPX), nullFloat(r.MPPY), nullFloat(r.Magnification), boolInt(r.MagEstimated),
+			nullStr(r.Compression), boolInt(r.Tiled), nullStr(r.AcquiredAt), nullStr(r.StudyUID), nullStr(r.SeriesUID),
+			extra, nullStr(r.Warning), nullStr(r.Error), hashedAt, w.scanID); err != nil {
+			return fmt.Errorf("upsert %s: %w", r.Path, err)
+		}
+	}
+	if len(w.touch) > 0 {
+		tc, err := tx.Prepare(`UPDATE files SET last_seen_scan = ?, missing = 0 WHERE path = ?`)
+		if err != nil {
+			return err
+		}
+		defer tc.Close()
+		for _, p := range w.touch {
+			if _, err := tc.Exec(w.scanID, p); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	w.puts, w.touch = w.puts[:0], w.touch[:0]
+	return nil
+}
+
+func nullStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+func nullInt(v int64) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}
+func nullFloat(v float64) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// Candidate is one unique piece of content (by SHA-256) that can be uploaded.
+type Candidate struct {
+	SHA256 string
+	Size   int64
+	Format string
+	Path   string // a present file holding this content
+}
+
+// UploadCandidates returns one readable, present file per unique checksum.
+func (s *Store) UploadCandidates(ctx context.Context) ([]Candidate, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT sha256, size, COALESCE(format, ''), MIN(path)
+		FROM files WHERE sha256 IS NOT NULL AND missing = 0 AND error IS NULL
+		GROUP BY sha256 ORDER BY MIN(path)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Candidate
+	for rows.Next() {
+		var c Candidate
+		if err := rows.Scan(&c.SHA256, &c.Size, &c.Format, &c.Path); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) HasObject(ctx context.Context, bucket, key, sha string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM objects WHERE bucket = ? AND key = ? AND sha256 = ?`,
+		bucket, key, sha).Scan(&n)
+	return n > 0, err
+}
+
+func (s *Store) RecordObject(ctx context.Context, sha string, size int64, bucket, key, url, etag string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO objects(bucket, key, sha256, size, url, etag, uploaded_at) VALUES (?,?,?,?,?,?,?)
+		ON CONFLICT(bucket, key) DO UPDATE SET sha256=excluded.sha256, size=excluded.size, url=excluded.url,
+		etag=excluded.etag, uploaded_at=excluded.uploaded_at`, bucket, key, sha, size, url, etag, now()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM upload_errors WHERE sha256 = ?`, sha); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) RecordUploadError(ctx context.Context, sha, msg string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO upload_errors(sha256, error, at) VALUES (?,?,?)
+		ON CONFLICT(sha256) DO UPDATE SET error=excluded.error, at=excluded.at`, sha, msg, now())
+	return err
+}
+
+// Row is one inventory row joined with duplicate count and upload state.
+type Row struct {
+	FileRecord
+	Mtime       time.Time
+	Missing     bool
+	DupCount    int
+	URL         string
+	UploadError string
+}
+
+// Rows streams every inventory row (present files first, by path).
+func (s *Store) Rows(ctx context.Context, includeMissing bool, fn func(Row) error) error {
+	q := `SELECT f.path, f.size, f.mtime_ns, COALESCE(f.sha256,''), COALESCE(f.format,''), COALESCE(f.vendor,''),
+	  COALESCE(f.scanner_model,''), COALESCE(f.scanner_serial,''), COALESCE(f.software,''), COALESCE(f.width,0),
+	  COALESCE(f.height,0), COALESCE(f.levels,0), COALESCE(f.mpp_x,0), COALESCE(f.mpp_y,0), COALESCE(f.magnification,0),
+	  COALESCE(f.mag_estimated,0), COALESCE(f.compression,''), COALESCE(f.tiled,0), COALESCE(f.acquired_at,''),
+	  COALESCE(f.study_uid,''), COALESCE(f.series_uid,''), COALESCE(f.extra,''), COALESCE(f.warning,''),
+	  COALESCE(f.error,''), f.missing,
+	  CASE WHEN f.sha256 IS NULL THEN 0 ELSE (SELECT COUNT(*) FROM files g WHERE g.sha256 = f.sha256 AND g.missing = 0) END,
+	  COALESCE((SELECT o.url FROM objects o WHERE o.sha256 = f.sha256 ORDER BY o.uploaded_at DESC LIMIT 1), ''),
+	  COALESCE((SELECT e.error FROM upload_errors e WHERE e.sha256 = f.sha256), '')
+	FROM files f`
+	if !includeMissing {
+		q += ` WHERE f.missing = 0`
+	}
+	q += ` ORDER BY f.missing, f.path`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r Row
+		var magEst, tiled, missing int
+		var extra string
+		if err := rows.Scan(&r.Path, &r.Size, &r.MtimeNs, &r.SHA256, &r.Format, &r.Vendor, &r.ScannerModel,
+			&r.ScannerSerial, &r.Software, &r.Width, &r.Height, &r.Levels, &r.MPPX, &r.MPPY, &r.Magnification,
+			&magEst, &r.Compression, &tiled, &r.AcquiredAt, &r.StudyUID, &r.SeriesUID, &extra, &r.Warning,
+			&r.Error, &missing, &r.DupCount, &r.URL, &r.UploadError); err != nil {
+			return err
+		}
+		r.MagEstimated, r.Tiled, r.Missing = magEst == 1, tiled == 1, missing == 1
+		r.Mtime = time.Unix(0, r.MtimeNs).UTC()
+		if extra != "" {
+			_ = json.Unmarshal([]byte(extra), &r.Extra)
+		}
+		if err := fn(r); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// DupGroup is a set of present files with identical content.
+type DupGroup struct {
+	SHA256 string
+	Size   int64
+	Paths  []string
+}
+
+func (s *Store) Duplicates(ctx context.Context) ([]DupGroup, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT f.sha256, f.size, f.path FROM files f
+		JOIN (SELECT sha256 FROM files WHERE sha256 IS NOT NULL AND missing = 0
+		      GROUP BY sha256 HAVING COUNT(*) > 1) d ON d.sha256 = f.sha256
+		WHERE f.missing = 0 ORDER BY f.size DESC, f.sha256, f.path`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DupGroup
+	for rows.Next() {
+		var sha, path string
+		var size int64
+		if err := rows.Scan(&sha, &size, &path); err != nil {
+			return nil, err
+		}
+		if n := len(out); n == 0 || out[n-1].SHA256 != sha {
+			out = append(out, DupGroup{SHA256: sha, Size: size})
+		}
+		out[len(out)-1].Paths = append(out[len(out)-1].Paths, path)
+	}
+	return out, rows.Err()
+}
+
+// Count is a labelled aggregate for the summary report.
+type Count struct {
+	Label string
+	Files int64
+	Bytes int64
+}
+
+// GroupCounts aggregates present files by a whitelisted expression.
+func (s *Store) GroupCounts(ctx context.Context, by string) ([]Count, error) {
+	exprs := map[string]string{
+		"format":        `COALESCE(format, '(unknown)')`,
+		"scanner":       `TRIM(COALESCE(vendor, '') || ' ' || COALESCE(scanner_model, ''))`,
+		"magnification": `CASE WHEN magnification IS NULL THEN '(unknown)' ELSE printf('%gx', magnification) || CASE WHEN mag_estimated = 1 THEN ' (est.)' ELSE '' END END`,
+	}
+	expr, ok := exprs[by]
+	if !ok {
+		return nil, fmt.Errorf("unknown grouping %q", by)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+expr+` AS label, COUNT(*), SUM(size) FROM files
+		WHERE missing = 0 GROUP BY label ORDER BY SUM(size) DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Count
+	for rows.Next() {
+		var c Count
+		if err := rows.Scan(&c.Label, &c.Files, &c.Bytes); err != nil {
+			return nil, err
+		}
+		if c.Label == "" {
+			c.Label = "(unknown)"
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// Totals summarises the present inventory.
+type Totals struct {
+	Files, Bytes             int64
+	UniqueFiles, UniqueBytes int64
+	Errors, Warnings         int64
+	Missing                  int64
+	UploadedUnique           int64
+	UploadErrors             int64
+}
+
+func (s *Store) Totals(ctx context.Context) (Totals, error) {
+	var t Totals
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(size),0),
+		COALESCE(SUM(error IS NOT NULL),0), COALESCE(SUM(warning IS NOT NULL),0) FROM files WHERE missing = 0`).
+		Scan(&t.Files, &t.Bytes, &t.Errors, &t.Warnings)
+	if err != nil {
+		return t, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(size),0) FROM
+		(SELECT sha256, MAX(size) AS size FROM files WHERE sha256 IS NOT NULL AND missing = 0 GROUP BY sha256)`).
+		Scan(&t.UniqueFiles, &t.UniqueBytes); err != nil {
+		return t, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE missing = 1`).Scan(&t.Missing); err != nil {
+		return t, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT o.sha256) FROM objects o
+		WHERE o.sha256 IN (SELECT sha256 FROM files WHERE missing = 0)`).Scan(&t.UploadedUnique); err != nil {
+		return t, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM upload_errors`).Scan(&t.UploadErrors)
+	return t, err
+}
