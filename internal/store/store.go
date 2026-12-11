@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS objects (
   PRIMARY KEY (endpoint, bucket, key)
 );
 CREATE INDEX IF NOT EXISTS objects_sha256 ON objects(sha256);
+CREATE TABLE IF NOT EXISTS bad_objects (
+  endpoint TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  key TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (endpoint, bucket, key)
+);
 CREATE TABLE IF NOT EXISTS upload_errors (
   sha256 TEXT PRIMARY KEY,
   error TEXT NOT NULL,
@@ -424,7 +431,26 @@ func (s *Store) RecordObject(ctx context.Context, sha string, size int64, endpoi
 	if _, err := tx.Exec(`DELETE FROM upload_errors WHERE sha256 = ?`, sha); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM bad_objects WHERE endpoint = ? AND bucket = ? AND key = ?`, endpoint, bucket, key); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// MarkBadObject records that the object at key failed verification. Its
+// metadata cannot be trusted, so it must be re-uploaded, never adopted, until
+// RecordObject records a verified copy.
+func (s *Store) MarkBadObject(ctx context.Context, endpoint, bucket, key string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO bad_objects(endpoint, bucket, key, at) VALUES (?,?,?,?)
+		ON CONFLICT(endpoint, bucket, key) DO UPDATE SET at=excluded.at`, endpoint, bucket, key, now())
+	return err
+}
+
+func (s *Store) IsBadObject(ctx context.Context, endpoint, bucket, key string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bad_objects WHERE endpoint = ? AND bucket = ? AND key = ?`,
+		endpoint, bucket, key).Scan(&n)
+	return n > 0, err
 }
 
 func (s *Store) RecordUploadError(ctx context.Context, sha, msg string) error {

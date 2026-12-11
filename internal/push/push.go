@@ -252,10 +252,17 @@ func (p *Pusher) one(ctx context.Context, st *store.Store, c store.Candidate, st
 	u := p.URL(key)
 
 	// Already in the bucket (e.g. uploaded by another run or another machine)?
-	if h, err := p.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(p.opt.Bucket), Key: aws.String(key)}); err == nil {
-		if aws.ToInt64(h.ContentLength) == c.Size && h.Metadata[metaSHA] == c.SHA256 {
-			atomic.AddInt64(&stats.AlreadyThere, 1)
-			return st.RecordObject(ctx, c.SHA256, c.Size, p.endpointID(), p.opt.Bucket, key, u, strings.Trim(aws.ToString(h.ETag), `"`))
+	// Not if an earlier upload to this key failed verification: its metadata lies.
+	bad, err := st.IsBadObject(ctx, p.endpointID(), p.opt.Bucket, key)
+	if err != nil {
+		return err
+	}
+	if !bad {
+		if h, err := p.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(p.opt.Bucket), Key: aws.String(key)}); err == nil {
+			if aws.ToInt64(h.ContentLength) == c.Size && h.Metadata[metaSHA] == c.SHA256 {
+				atomic.AddInt64(&stats.AlreadyThere, 1)
+				return st.RecordObject(ctx, c.SHA256, c.Size, p.endpointID(), p.opt.Bucket, key, u, strings.Trim(aws.ToString(h.ETag), `"`))
+			}
 		}
 	}
 
@@ -299,8 +306,18 @@ func (p *Pusher) one(ctx context.Context, st *store.Store, c store.Candidate, st
 		return err
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != c.SHA256 {
-		_, _ = p.client.DeleteObject(context.WithoutCancel(ctx), &s3.DeleteObjectInput{Bucket: aws.String(p.opt.Bucket), Key: aws.String(key)})
-		return fmt.Errorf("content changed since scan (sha256 %s, expected %s); object removed, re-run the scan", got, c.SHA256)
+		bg := context.WithoutCancel(ctx)
+		verr := fmt.Errorf("content changed since scan (sha256 %s, expected %s)", got, c.SHA256)
+		// Record the bad object before deleting, so a failed or interrupted delete
+		// can never let a later push adopt it by its (wrong) sha256 metadata.
+		markErr := st.MarkBadObject(bg, p.endpointID(), p.opt.Bucket, key)
+		if _, err := p.client.DeleteObject(bg, &s3.DeleteObjectInput{Bucket: aws.String(p.opt.Bucket), Key: aws.String(key)}); err != nil {
+			if markErr != nil {
+				return fmt.Errorf("%w; cannot remove bad object %s: %v; cannot record it either: %v; delete it by hand", verr, key, err, markErr)
+			}
+			return fmt.Errorf("%w; cannot remove bad object %s: %v; it will be overwritten on the next push, re-run the scan", verr, key, err)
+		}
+		return fmt.Errorf("%w; object removed, re-run the scan", verr)
 	}
 	atomic.AddInt64(&stats.Uploaded, 1)
 	atomic.AddInt64(&stats.BytesUploaded, c.Size)

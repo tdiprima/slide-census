@@ -27,6 +27,7 @@ type fakeS3 struct {
 	objects map[string][]byte
 	meta    map[string]string // key -> sha256 metadata
 	puts    int
+	failDel bool // DELETE returns 500 and leaves the object
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +58,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"etag"`)
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
+		if f.failDel {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		delete(f.objects, key)
 		w.WriteHeader(http.StatusNoContent)
 	default:
@@ -219,5 +224,56 @@ func TestScanPushReport(t *testing.T) {
 	summary, _ := os.ReadFile(filepath.Join(out, report.SummaryMD))
 	if !strings.Contains(string(summary), "| aperio-svs | 2 |") {
 		t.Errorf("summary:\n%s", summary)
+	}
+}
+
+// A file changed (same size) between scan and push, and the bad upload cannot
+// be deleted. The next push must not adopt that object by its sha256 metadata.
+func TestBadUploadNotAdoptedWhenDeleteFails(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	ctx := context.Background()
+
+	root := t.TempDir()
+	path := filepath.Join(root, "case.svs")
+	write(t, path, tinySVS("SS1"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "inv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := scan.Run(ctx, st, scan.Options{Roots: []string{root}, Extensions: scan.DefaultExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, tinySVS("SS2")) // same size, different bytes
+
+	s3 := &fakeS3{objects: map[string][]byte{}, meta: map[string]string{}, failDel: true}
+	srv := httptest.NewServer(s3)
+	defer srv.Close()
+	p, err := push.New(ctx, push.Options{Endpoint: srv.URL, Bucket: "slides", PathStyle: true, Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for run := 1; run <= 2; run++ {
+		ps, err := p.Run(ctx, st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ps.Failed != 1 || ps.AlreadyThere != 0 || s3.puts != run {
+			t.Fatalf("run %d: %s puts=%d", run, ps, s3.puts)
+		}
+	}
+	var url, uerr string
+	if err := st.Rows(ctx, false, func(r store.Row) error { url, uerr = r.URL, r.UploadError; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if url != "" {
+		t.Errorf("bad object recorded as uploaded: %s", url)
+	}
+	if !strings.Contains(uerr, "cannot remove bad object") {
+		t.Errorf("delete failure not surfaced: %q", uerr)
 	}
 }
