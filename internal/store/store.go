@@ -189,22 +189,57 @@ func (s *Store) StartScan(roots []string) (int64, error) {
 }
 
 // FinishScan marks files under roots that this scan did not see as missing,
-// and returns how many were marked.
-func (s *Store) FinishScan(scanID int64, roots []string) (int64, error) {
-	var total int64
+// and returns how many were marked. Files at or under an unreadable path are
+// left alone: the scan could not see them, which does not mean they are gone.
+func (s *Store) FinishScan(scanID int64, roots, unreadable []string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var unseen []string
 	for _, root := range roots {
 		prefix := strings.TrimSuffix(root, "/") + "/"
-		res, err := s.db.Exec(`UPDATE files SET missing = 1
+		rows, err := tx.Query(`SELECT path FROM files
 			WHERE missing = 0 AND (last_seen_scan IS NULL OR last_seen_scan <> ?)
 			AND (path = ? OR substr(path, 1, length(?)) = ?)`, scanID, root, prefix, prefix)
 		if err != nil {
-			return total, err
+			return 0, err
 		}
-		n, _ := res.RowsAffected()
-		total += n
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			if !under(p, unreadable) {
+				unseen = append(unseen, p)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
 	}
-	_, err := s.db.Exec(`UPDATE scans SET finished_at = ? WHERE id = ?`, now(), scanID)
-	return total, err
+	for _, p := range unseen {
+		if _, err := tx.Exec(`UPDATE files SET missing = 1 WHERE path = ?`, p); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE scans SET finished_at = ? WHERE id = ?`, now(), scanID); err != nil {
+		return 0, err
+	}
+	return int64(len(unseen)), tx.Commit()
+}
+
+// under reports whether path is one of dirs or inside one of them.
+func under(path string, dirs []string) bool {
+	for _, d := range dirs {
+		if path == d || strings.HasPrefix(path, strings.TrimSuffix(d, "/")+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // Writer batches inventory writes into transactions. Safe for concurrent use.

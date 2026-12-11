@@ -50,13 +50,14 @@ type Stats struct {
 	Warnings    int64
 	Errors      int64
 	Missing     int64 // previously inventoried files not found this time
+	Unreadable  int64 // directories or entries the walk could not read
 }
 
 func (s *Stats) String() string {
-	return fmt.Sprintf("candidates=%d hashed=%d (%s) unchanged=%d not-slides=%d warnings=%d errors=%d missing=%d",
+	return fmt.Sprintf("candidates=%d hashed=%d (%s) unchanged=%d not-slides=%d warnings=%d errors=%d missing=%d unreadable=%d",
 		atomic.LoadInt64(&s.Candidates), atomic.LoadInt64(&s.Hashed), human.Bytes(atomic.LoadInt64(&s.BytesHashed)),
 		atomic.LoadInt64(&s.Unchanged), atomic.LoadInt64(&s.NotSlides), atomic.LoadInt64(&s.Warnings),
-		atomic.LoadInt64(&s.Errors), atomic.LoadInt64(&s.Missing))
+		atomic.LoadInt64(&s.Errors), atomic.LoadInt64(&s.Missing), atomic.LoadInt64(&s.Unreadable))
 }
 
 type job struct {
@@ -129,7 +130,7 @@ func Run(ctx context.Context, st *store.Store, opt Options) (*Stats, error) {
 		}()
 	}
 
-	walkErr := walk(ctx, roots, exts, opt, stats, jobs)
+	unreadable, walkErr := walk(ctx, roots, exts, opt, stats, jobs)
 	close(jobs)
 	wg.Wait()
 	close(done)
@@ -143,7 +144,10 @@ func Run(ctx context.Context, st *store.Store, opt Options) (*Stats, error) {
 	if walkErr != nil {
 		return stats, walkErr // interrupted: do not mark unseen files missing
 	}
-	missing, err := st.FinishScan(scanID, roots)
+	if len(unreadable) > 0 {
+		opt.Log.Printf("warning: %d paths could not be read; inventory under them is kept, not marked missing", len(unreadable))
+	}
+	missing, err := st.FinishScan(scanID, roots, unreadable)
 	stats.Missing = missing
 	return stats, err
 }
@@ -157,7 +161,10 @@ func excluded(name string, patterns []string) bool {
 	return false
 }
 
-func walk(ctx context.Context, roots []string, exts map[string]bool, opt Options, stats *Stats, jobs chan<- job) error {
+// walk feeds candidate files to jobs and returns the paths it could not read,
+// so missing-file reconciliation can skip them.
+func walk(ctx context.Context, roots []string, exts map[string]bool, opt Options, stats *Stats, jobs chan<- job) ([]string, error) {
+	var unreadable []string
 	for _, root := range roots {
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -165,6 +172,8 @@ func walk(ctx context.Context, roots []string, exts map[string]bool, opt Options
 			}
 			if err != nil {
 				opt.Log.Printf("warning: %s: %v", p, err)
+				atomic.AddInt64(&stats.Unreadable, 1)
+				unreadable = append(unreadable, p)
 				if d != nil && d.IsDir() && p != root {
 					return fs.SkipDir
 				}
@@ -186,6 +195,8 @@ func walk(ctx context.Context, roots []string, exts map[string]bool, opt Options
 			fi, err := d.Info()
 			if err != nil {
 				opt.Log.Printf("warning: %s: %v", p, err)
+				atomic.AddInt64(&stats.Unreadable, 1)
+				unreadable = append(unreadable, p)
 				return nil
 			}
 			atomic.AddInt64(&stats.Candidates, 1)
@@ -197,10 +208,10 @@ func walk(ctx context.Context, roots []string, exts map[string]bool, opt Options
 			return nil
 		})
 		if err != nil {
-			return err
+			return unreadable, err
 		}
 	}
-	return nil
+	return unreadable, nil
 }
 
 func processFile(ctx context.Context, st *store.Store, w *store.Writer, j job, opt Options, stats *Stats, buf []byte) error {
