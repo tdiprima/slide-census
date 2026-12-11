@@ -67,3 +67,21 @@ func TestMigrateLegacyObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Content recorded under an older extension is found by its extension-less key base.
+func TestHasObjectMatchesAnyExtension(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "inv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.RecordObject(ctx, "abc", 1, "", "b", "p/ab/abc.tif", "u", "e"); err != nil {
+		t.Fatal(err)
+	}
+	for base, want := range map[string]bool{"p/ab/abc": true, "p/ab/ab": false, "q/ab/abc": false} {
+		if ok, _ := st.HasObject(ctx, "", "b", base, "abc"); ok != want {
+			t.Errorf("HasObject(%q) = %v, want %v", base, ok, want)
+		}
+	}
+}

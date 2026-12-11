@@ -277,3 +277,52 @@ func TestBadUploadNotAdoptedWhenDeleteFails(t *testing.T) {
 		t.Errorf("delete failure not surfaced: %q", uerr)
 	}
 }
+
+// Identical content named .tif and .tiff is one object, even when the file the
+// push picked as the source is deleted and the other one is picked next time.
+func TestSourceRenameDoesNotReupload(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+	ctx := context.Background()
+
+	root := t.TempDir()
+	a := tinySVS("SS1")
+	write(t, filepath.Join(root, "a.tif"), a)
+	write(t, filepath.Join(root, "b.tiff"), a)
+	st, err := store.Open(filepath.Join(t.TempDir(), "inv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	so := scan.Options{Roots: []string{root}, Extensions: scan.DefaultExtensions}
+
+	s3 := &fakeS3{objects: map[string][]byte{}, meta: map[string]string{}}
+	srv := httptest.NewServer(s3)
+	defer srv.Close()
+	p, err := push.New(ctx, push.Options{Endpoint: srv.URL, Bucket: "slides", PathStyle: true, Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, remove := range []string{"", "a.tif"} {
+		if remove != "" {
+			os.Remove(filepath.Join(root, remove))
+		}
+		if _, err := scan.Run(ctx, st, so); err != nil {
+			t.Fatal(err)
+		}
+		ps, err := p.Run(ctx, st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s3.puts != 1 || ps.Failed != 0 {
+			t.Fatalf("run %d: %s puts=%d", i+1, ps, s3.puts)
+		}
+	}
+	for k := range s3.objects {
+		if !strings.HasSuffix(k, ".svs") { // extension follows the detected format
+			t.Errorf("key %q", k)
+		}
+	}
+}

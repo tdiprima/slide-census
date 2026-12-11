@@ -390,7 +390,7 @@ type Candidate struct {
 
 // UploadCandidates returns one readable, present file per unique checksum.
 func (s *Store) UploadCandidates(ctx context.Context) ([]Candidate, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT sha256, size, COALESCE(format, ''), MIN(path)
+	rows, err := s.db.QueryContext(ctx, `SELECT sha256, size, COALESCE(MIN(format), ''), MIN(path)
 		FROM files WHERE sha256 IS NOT NULL AND missing = 0 AND error IS NULL
 		GROUP BY sha256 ORDER BY MIN(path)`)
 	if err != nil {
@@ -408,12 +408,16 @@ func (s *Store) UploadCandidates(ctx context.Context) ([]Candidate, error) {
 	return out, rows.Err()
 }
 
-// HasObject reports whether sha was recorded at key in bucket on endpoint.
-// The same bucket name on another endpoint is a different destination.
-func (s *Store) HasObject(ctx context.Context, endpoint, bucket, key, sha string) (bool, error) {
+// HasObject reports whether sha was recorded in bucket on endpoint at keyBase,
+// with or without an extension ("p/ab/abc" matches "p/ab/abc.svs"). Matching
+// any extension keeps content uploaded under an older naming rule from being
+// uploaded again. The same bucket name on another endpoint is a different
+// destination.
+func (s *Store) HasObject(ctx context.Context, endpoint, bucket, keyBase, sha string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM objects WHERE endpoint = ? AND bucket = ? AND key = ? AND sha256 = ?`,
-		endpoint, bucket, key, sha).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM objects WHERE endpoint = ? AND bucket = ? AND sha256 = ?
+		AND (key = ? OR substr(key, 1, length(?) + 1) = ? || '.')`,
+		endpoint, bucket, sha, keyBase, keyBase, keyBase).Scan(&n)
 	return n > 0, err
 }
 

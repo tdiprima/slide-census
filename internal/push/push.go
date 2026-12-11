@@ -115,22 +115,34 @@ func (p *Pusher) Check(ctx context.Context) error {
 }
 
 // Key returns the object key for a piece of content.
-func (p *Pusher) Key(c store.Candidate) string {
-	return path.Join(p.opt.Prefix, c.SHA256[:2], c.SHA256+objectExt(c))
+func (p *Pusher) Key(c store.Candidate) string { return p.keyBase(c) + objectExt(c) }
+
+// keyBase is the key without its extension; content is addressed by checksum.
+func (p *Pusher) keyBase(c store.Candidate) string {
+	return path.Join(p.opt.Prefix, c.SHA256[:2], c.SHA256)
+}
+
+// formatExt maps detected formats to one extension each, so identical content
+// gets one key whatever its files are named (".tif" vs ".tiff").
+var formatExt = map[string]string{
+	"aperio-svs":     ".svs",
+	"hamamatsu-ndpi": ".ndpi",
+	"ome-tiff":       ".ome.tiff",
+	"dicom-wsi":      ".dcm",
+	"generic-tiff":   ".tiff",
+	"philips-tiff":   ".tiff",
+	"ventana-bif":    ".bif",
 }
 
 func objectExt(c store.Candidate) string {
-	lower := strings.ToLower(c.Path)
-	for _, e := range []string{".ome.tiff", ".ome.tif"} {
-		if strings.HasSuffix(lower, e) {
-			return e
-		}
+	if e, ok := formatExt[c.Format]; ok {
+		return e
 	}
-	ext := filepath.Ext(lower)
-	if ext == "" && c.Format == "dicom-wsi" {
-		return ".dcm"
+	// Unparseable header: scan records the format as "unknown.<ext>".
+	if e, ok := strings.CutPrefix(c.Format, "unknown"); ok && e != "" {
+		return e
 	}
-	return ext
+	return strings.ToLower(filepath.Ext(c.Path))
 }
 
 // endpointID names the S3 service objects are recorded against; empty means AWS.
@@ -161,7 +173,7 @@ func (p *Pusher) URL(key string) string {
 
 func contentType(key string) string {
 	switch strings.ToLower(filepath.Ext(key)) {
-	case ".tif", ".tiff":
+	case ".tif", ".tiff", ".bif":
 		return "image/tiff"
 	case ".dcm":
 		return "application/dicom"
@@ -178,7 +190,7 @@ func (p *Pusher) Run(ctx context.Context, st *store.Store) (*Stats, error) {
 	stats := &Stats{}
 	var todo []store.Candidate
 	for _, c := range cands {
-		ok, err := st.HasObject(ctx, p.endpointID(), p.opt.Bucket, p.Key(c), c.SHA256)
+		ok, err := st.HasObject(ctx, p.endpointID(), p.opt.Bucket, p.keyBase(c), c.SHA256)
 		if err != nil {
 			return nil, err
 		}
